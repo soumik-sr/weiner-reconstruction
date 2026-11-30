@@ -1,0 +1,413 @@
+{
+ "cells": [
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": "# Wiener deconvolution + a simple XGBoost parameter selector\n\nThe complete original Wiener-filter notebook is retained below. The new section\ntrains XGBoost to select **one of the same six K = 1/SNR values**.\nXGBoost selects a parameter; the Wiener filter still reconstructs the image.\n\n**Run:** put `autoexposed_img.csv` and `PSF_padded.csv` beside this notebook,\nthen choose **Run All**. The original CSV-reading, crop, and PSF alignment\nconventions are retained; check the CSV headers and PSF alignment for your data.\n\nIf needed, run the following in a separate notebook cell first:\n```python\n%pip install numpy pandas matplotlib xgboost\n```\nRestart the kernel after installation if necessary.\n\n**Training limitation:** no clean microscope image was supplied. Training therefore\nuses clearly identified synthetic cell-like images, blurred with your supplied PSF\nand corrupted with simulated Gaussian noise. These are not real microscope\ntraining samples. Evaluation holds out entire synthetic scenes. Predictions on\nthe actual microscope image are exploratory, not validated optimal parameters.\n",
+   "id": "cell-00"
+  },
+  {
+   "cell_type": "markdown",
+   "id": "cell-01",
+   "metadata": {},
+   "source": [
+    "# Wiener Filter Deconvolution of a Blurred Cell Image\n",
+    "\n",
+    "This notebook applies a Wiener filter to the supplied blurred microscope image using the supplied point-spread function (PSF).\n",
+    "\n",
+    "The implementation follows the Wiener-filter formulation from the course notes:\n",
+    "\n",
+    "\\[\n",
+    "W(f_x,f_y)=\f",
+    "rac{H^*(f_x,f_y)}\n",
+    "{|H(f_x,f_y)|^2+1/\\mathrm{SNR}}\n",
+    "\\]\n",
+    "\n",
+    "where a constant value of \\(1/\\mathrm{SNR}\\) is used for every spatial frequency.\n",
+    "\n",
+    "The reconstruction is\n",
+    "\n",
+    "\\[\n",
+    "\\hat G_{\\mathrm{in}}(f_x,f_y)=W(f_x,f_y)G_{\\mathrm{out}}(f_x,f_y)\n",
+    "\\]\n",
+    "\n",
+    "followed by an inverse 2D Fourier transform.\n"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "cell-02",
+   "metadata": {
+    "execution": {
+     "iopub.execute_input": "2026-08-11T19:08:41.373452Z",
+     "iopub.status.busy": "2026-08-11T19:08:41.373328Z",
+     "iopub.status.idle": "2026-08-11T19:08:41.639950Z",
+     "shell.execute_reply": "2026-08-11T19:08:41.639386Z"
+    }
+   },
+   "outputs": [],
+   "source": [
+    "import numpy as np\n",
+    "import matplotlib.pyplot as plt\n",
+    "import pandas as pd\n",
+    "\n",
+    "plt.rcParams[\"figure.figsize\"] = (6, 5)\n"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "cell-03",
+   "metadata": {},
+   "source": [
+    "## 1. Read and display the blurred image\n",
+    "\n",
+    "The CSV is read using the same procedure as the supplied example notebook. The resulting matrix is cropped to \\(255\\times255\\).\n"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "cell-04",
+   "metadata": {
+    "execution": {
+     "iopub.execute_input": "2026-08-11T19:08:41.642633Z",
+     "iopub.status.busy": "2026-08-11T19:08:41.642412Z",
+     "iopub.status.idle": "2026-08-11T19:08:41.825226Z",
+     "shell.execute_reply": "2026-08-11T19:08:41.824671Z"
+    }
+   },
+   "outputs": [],
+   "source": [
+    "img = pd.read_csv(\"autoexposed_img.csv\")\n",
+    "img = img.to_numpy()\n",
+    "img = img[0:255, 0:255]\n",
+    "\n",
+    "print(\"Blurred image shape:\", img.shape)\n",
+    "print(\"Minimum:\", img.min())\n",
+    "print(\"Maximum:\", img.max())\n",
+    "\n",
+    "plt.figure()\n",
+    "plt.imshow(img, cmap=\"gray\")\n",
+    "plt.title(\"Blurred Cell Image\")\n",
+    "plt.axis(\"off\")\n",
+    "plt.show()\n"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "cell-05",
+   "metadata": {},
+   "source": [
+    "## 2. Read, center, and normalize the PSF\n",
+    "\n",
+    "The supplied notebook shifts the PSF by one pixel along the x-axis and normalizes its total sum to one. The same preparation is used here.\n"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "cell-06",
+   "metadata": {
+    "execution": {
+     "iopub.execute_input": "2026-08-11T19:08:41.828001Z",
+     "iopub.status.busy": "2026-08-11T19:08:41.827848Z",
+     "iopub.status.idle": "2026-08-11T19:08:41.901427Z",
+     "shell.execute_reply": "2026-08-11T19:08:41.901081Z"
+    }
+   },
+   "outputs": [],
+   "source": [
+    "h = pd.read_csv(\"PSF_padded.csv\")\n",
+    "h = h.to_numpy()\n",
+    "h = h[0:255, 0:255]\n",
+    "\n",
+    "h = np.roll(h, -1, axis=1)\n",
+    "h = h / np.sum(h)\n",
+    "\n",
+    "print(\"PSF shape:\", h.shape)\n",
+    "print(\"PSF sum:\", h.sum())\n",
+    "print(\"PSF maximum:\", h.max())\n",
+    "\n",
+    "plt.figure()\n",
+    "plt.imshow(h, cmap=\"gray\")\n",
+    "plt.title(\"Normalized PSF\")\n",
+    "plt.axis(\"off\")\n",
+    "plt.show()\n"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "cell-07",
+   "metadata": {},
+   "source": [
+    "## 3. Fourier-domain Wiener filter\n",
+    "\n",
+    "The imaging model is\n",
+    "\n",
+    "\\[\n",
+    "G_{out}=G_{in}H+N.\n",
+    "\\]\n",
+    "\n",
+    "For a constant \\(1/\\mathrm{SNR}\\), the Wiener filter is\n",
+    "\n",
+    "\\[\n",
+    "W=\\frac{H^*}{|H|^2+1/\\mathrm{SNR}}.\n",
+    "\\]\n",
+    "\n",
+    "The inverse Fourier transform of \\(WG_{out}\\) gives the estimated object. The real part is used for display as requested.\n"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "cell-08",
+   "metadata": {
+    "execution": {
+     "iopub.execute_input": "2026-08-11T19:08:41.910885Z",
+     "iopub.status.busy": "2026-08-11T19:08:41.910742Z",
+     "iopub.status.idle": "2026-08-11T19:08:41.929173Z",
+     "shell.execute_reply": "2026-08-11T19:08:41.928592Z"
+    }
+   },
+   "outputs": [],
+   "source": [
+    "# Fourier transforms of the blurred image and PSF.\n",
+    "# The shifts follow the centered-grid convention used in the course notes.\n",
+    "Gout = np.fft.fftshift(\n",
+    "    np.fft.fft2(\n",
+    "        np.fft.ifftshift(img)\n",
+    "    )\n",
+    ")\n",
+    "\n",
+    "H = np.fft.fftshift(\n",
+    "    np.fft.fft2(\n",
+    "        np.fft.ifftshift(h)\n",
+    "    )\n",
+    ")\n",
+    "\n",
+    "one_over_snr_values = [10, 1, 0.1, 0.01, 0.001, 0.0001]\n",
+    "\n",
+    "def wiener_deconvolution(Gout, H, one_over_snr):\n",
+    "    W = np.conj(H) / (np.abs(H)**2 + one_over_snr)\n",
+    "    G_est = W * Gout\n",
+    "\n",
+    "    g_est = np.fft.fftshift(\n",
+    "        np.fft.ifft2(\n",
+    "            np.fft.ifftshift(G_est)\n",
+    "        )\n",
+    "    )\n",
+    "\n",
+    "    return np.real(g_est)\n",
+    "\n",
+    "results = {}\n",
+    "\n",
+    "for one_over_snr in one_over_snr_values:\n",
+    "    results[one_over_snr] = wiener_deconvolution(\n",
+    "        Gout, H, one_over_snr\n",
+    "    )\n",
+    "\n",
+    "print(\"Computed reconstructions for:\")\n",
+    "print(one_over_snr_values)\n"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "cell-09",
+   "metadata": {},
+   "source": [
+    "## 4. Display all deconvolution results\n",
+    "\n",
+    "First, all results are displayed with the same intensity scale (0–255) so that changes can be compared directly. A second figure uses a 1–99 percentile display range for each reconstruction so that the structure remains visible even when the overall intensity changes substantially.\n"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "cell-10",
+   "metadata": {
+    "execution": {
+     "iopub.execute_input": "2026-08-11T19:08:41.930411Z",
+     "iopub.status.busy": "2026-08-11T19:08:41.930313Z",
+     "iopub.status.idle": "2026-08-11T19:08:42.807108Z",
+     "shell.execute_reply": "2026-08-11T19:08:42.806655Z"
+    }
+   },
+   "outputs": [],
+   "source": [
+    "# Common display scale for direct comparison\n",
+    "fig, axes = plt.subplots(2, 3, figsize=(12, 8))\n",
+    "\n",
+    "for ax, one_over_snr in zip(axes.ravel(), one_over_snr_values):\n",
+    "    ax.imshow(\n",
+    "        results[one_over_snr],\n",
+    "        cmap=\"gray\",\n",
+    "        vmin=0,\n",
+    "        vmax=255\n",
+    "    )\n",
+    "    ax.set_title(f\"1/SNR = {one_over_snr:g}\")\n",
+    "    ax.axis(\"off\")\n",
+    "\n",
+    "fig.suptitle(\"Wiener Deconvolution Results (common scale: 0–255)\")\n",
+    "plt.tight_layout()\n",
+    "plt.show()\n",
+    "\n",
+    "\n",
+    "# Individual robust contrast scaling for visibility\n",
+    "fig, axes = plt.subplots(2, 3, figsize=(12, 8))\n",
+    "\n",
+    "for ax, one_over_snr in zip(axes.ravel(), one_over_snr_values):\n",
+    "    result = results[one_over_snr]\n",
+    "    vmin, vmax = np.percentile(result, [1, 99])\n",
+    "\n",
+    "    ax.imshow(\n",
+    "        result,\n",
+    "        cmap=\"gray\",\n",
+    "        vmin=vmin,\n",
+    "        vmax=vmax\n",
+    "    )\n",
+    "    ax.set_title(f\"1/SNR = {one_over_snr:g}\")\n",
+    "    ax.axis(\"off\")\n",
+    "\n",
+    "fig.suptitle(\"Wiener Deconvolution Results (1–99 percentile contrast)\")\n",
+    "plt.tight_layout()\n",
+    "plt.show()\n"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "cell-11",
+   "metadata": {},
+   "source": [
+    "## 5. Numerical ranges of the reconstructed images\n",
+    "\n",
+    "The minimum and maximum values are shown to make the growth of artifacts at very small \\(1/\\mathrm{SNR}\\) values explicit.\n"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "cell-12",
+   "metadata": {
+    "execution": {
+     "iopub.execute_input": "2026-08-11T19:08:42.816138Z",
+     "iopub.status.busy": "2026-08-11T19:08:42.816010Z",
+     "iopub.status.idle": "2026-08-11T19:08:42.820206Z",
+     "shell.execute_reply": "2026-08-11T19:08:42.819704Z"
+    }
+   },
+   "outputs": [],
+   "source": [
+    "print(f\"{'1/SNR':>10} {'min':>12} {'max':>12} {'mean':>12} {'std':>12}\")\n",
+    "print(\"-\" * 62)\n",
+    "\n",
+    "for one_over_snr in one_over_snr_values:\n",
+    "    result = results[one_over_snr]\n",
+    "    print(\n",
+    "        f\"{one_over_snr:>10g} \"\n",
+    "        f\"{result.min():>12.3f} \"\n",
+    "        f\"{result.max():>12.3f} \"\n",
+    "        f\"{result.mean():>12.3f} \"\n",
+    "        f\"{result.std():>12.3f}\"\n",
+    "    )\n"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "cell-13",
+   "metadata": {},
+   "source": [
+    "## 6. Observations\n",
+    "\n",
+    "- **Large \\(1/\\mathrm{SNR}\\)** means stronger regularization. The reconstruction is conservative and suppresses high-frequency information, so the image remains smoother and fine detail is less pronounced.\n",
+    "- As \\(1/\\mathrm{SNR}\\) is reduced, the assumed SNR increases. The filter becomes more willing to recover frequencies for which the optical transfer function is small, so the cell structures become sharper.\n",
+    "- For very small \\(1/\\mathrm{SNR}\\), the result approaches inverse filtering. High-frequency noise and reconstruction artifacts become increasingly visible because small values of the transfer function are effectively being inverted.\n",
+    "- The results therefore demonstrate the main Wiener-filter trade-off: **more regularization gives a smoother, more stable reconstruction; less regularization gives more detail but greater sensitivity to noise and artifacts.**\n",
+    "- The final images should not be interpreted as recovering information that is completely absent from the measurement. Wiener filtering estimates the object while balancing the available signal against the assumed noise level.\n"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": "## 7. XGBoost: the simple idea\n\n1. Generate clean synthetic cell-like images on a 0-1 intensity scale.\n2. Blur each with the same prepared PSF and add different noise levels.\n3. Try the six Wiener parameters. The value with the lowest **unclipped MSE**\n   against the known clean synthetic image becomes the training label.\n4. Train a small XGBoost regressor to predict `log10(K)` from five observable features.\n5. Map the prediction to the nearest of the six original values.\n\nWhy regression? It handles the ordered, logarithmically spaced targets without\nrequiring every possible parameter class to appear in the training set.\nThe known simulated noise level and clean reference are used to construct data\nand labels, **never as model inputs**.\n",
+   "id": "cell-14"
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "source": "from xgboost import XGBRegressor\n\nSEED = 42                    # Repeatable synthetic data and model fitting.\nN_SCENES = 60                # Small teaching dataset, not a tuned choice.\nNOISE_LEVELS = [0.0003, 0.003, 0.02, 0.08, 0.25]  # On the 0-1 scale.\nK_VALUES = np.asarray(one_over_snr_values, dtype=float)\nLOG_K_VALUES = np.log10(K_VALUES)\nFEATURE_NAMES = ['mean', 'std', 'gradient_energy', 'estimated_noise', 'estimated_snr_db']\nrng = np.random.default_rng(SEED)\n\ndef centered_fft(image):\n    return np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(image)))\n\ndef centered_ifft(spectrum):\n    return np.fft.fftshift(np.fft.ifft2(np.fft.ifftshift(spectrum))).real\n\ndef make_clean_scene(shape, rng):\n    \"\"\"Independent synthetic scene: smooth dark disks on a light background.\"\"\"\n    yy, xx = np.mgrid[:shape[0], :shape[1]]\n    scene = np.full(shape, rng.uniform(0.65, 0.95), dtype=float)\n    for _ in range(int(rng.integers(8, 25))):\n        cx, cy = rng.uniform(0, shape[1]), rng.uniform(0, shape[0])\n        radius = rng.uniform(0.025, 0.09) * min(shape)\n        distance = np.sqrt((xx - cx)**2 + (yy - cy)**2)\n        edge = np.clip((distance - radius) / 0.8, -50, 50)\n        disk = 1.0 / (1.0 + np.exp(edge))\n        scene -= rng.uniform(0.15, 0.45) * disk\n    return np.clip(scene, 0, 1)\n\ndef extract_features(observed):\n    \"\"\"Only use the observed image; no clean image or true noise is needed.\"\"\"\n    # For independent Gaussian noise, a second difference has variance 6*sigma^2.\n    second_difference = np.diff(observed, n=2, axis=1)\n    mad = np.median(np.abs(second_difference - np.median(second_difference)))\n    noise_std = mad / (0.67448975 * np.sqrt(6))\n    # Image structure can bias this noise estimate. SNR is only a rough proxy.\n    noise_power = max(noise_std**2, 1e-12)\n    signal_power = max(observed.var() - noise_power, 1e-12)\n    snr_db = 10 * np.log10(signal_power / noise_power)\n    gy, gx = np.gradient(observed)\n    return [observed.mean(), observed.std(), np.mean(gx**2 + gy**2), noise_std, snr_db]\n\ndef choose_k(log_predictions):\n    log_predictions = np.asarray(log_predictions).reshape(-1)\n    indices = np.argmin(np.abs(log_predictions[:, None] - LOG_K_VALUES), axis=1)\n    return K_VALUES[indices], indices\n",
+   "execution_count": null,
+   "outputs": [],
+   "id": "cell-15"
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": "## 8. Create labelled synthetic examples\n\nThere are 60 independent scenes and five noisy measurements per scene (300\nexamples). Noise levels span quiet to noisy observations. They are illustrative,\nnot estimated from the real measurement. Small random variations avoid using only\nfive exact noise strengths. Noisy images are not clipped: clipping would change\nthe assumed additive-noise model. Training and inference both use the 0-1 scale.\n\nThe PSF and FFT boundary convention match the original experiment. This is useful\nfor a small demonstration, but does not establish robustness to a different PSF,\nreal microscope noise, or nonperiodic boundaries.\n",
+   "id": "cell-16"
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "source": "X, labels, scene_ids, candidate_errors = [], [], [], []\n\nfor scene_id in range(N_SCENES):\n    clean = make_clean_scene(img.shape, rng)\n    blurred = centered_ifft(H * centered_fft(clean))\n    for noise_level in NOISE_LEVELS:\n        sigma = noise_level * rng.uniform(0.8, 1.2)\n        observed = blurred + rng.normal(0, sigma, size=clean.shape)\n        spectrum = centered_fft(observed)\n        errors = []\n        for k in K_VALUES:\n            restored = wiener_deconvolution(spectrum, H, k)\n            errors.append(np.mean((restored - clean)**2))\n        best_index = int(np.argmin(errors))\n        X.append(extract_features(observed))\n        labels.append(LOG_K_VALUES[best_index])\n        scene_ids.append(scene_id)\n        candidate_errors.append(errors)\n\nX = np.asarray(X)\nlabels = np.asarray(labels)\nscene_ids = np.asarray(scene_ids)\ncandidate_errors = np.asarray(candidate_errors)\nprint(f'Synthetic training/evaluation examples: {len(X)} from {N_SCENES} scenes')\nprint('Candidate K label counts:')\nprint(pd.Series(10.0**labels).value_counts().sort_index())\n",
+   "execution_count": null,
+   "outputs": [],
+   "id": "cell-17"
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": "## 9. Train a small XGBoost model\n\nThe first 45 independently generated scenes train the model; the other 15 scenes\nare held out. All noisy versions of a scene stay in one partition. This avoids\ntesting on another noise realization of the same clean training image.\n\n- `n_estimators=100`: a small ensemble for a teaching example.\n- `max_depth=3`: shallow trees to limit model complexity.\n- `learning_rate=0.05`: modest updates from each boosting round.\n- `objective='reg:squarederror'`: predict a numeric log-parameter.\n- `tree_method='hist'`: efficient CPU training; no GPU required.\n- `random_state=42`: reproducible model configuration.\n- `n_jobs=2`: limit CPU use.\n\nThese are simple starting settings, not claimed best hyperparameters. Tree models\ndo not require standardizing these numerical features.\n",
+   "id": "cell-18"
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "source": "train_mask = scene_ids < 45\ntest_mask = ~train_mask\nassert set(scene_ids[train_mask]).isdisjoint(set(scene_ids[test_mask]))\n\nmodel = XGBRegressor(\n    n_estimators=100,\n    max_depth=3,\n    learning_rate=0.05,\n    objective='reg:squarederror',\n    tree_method='hist',\n    random_state=SEED,\n    n_jobs=2,\n)\nmodel.fit(X[train_mask], labels[train_mask])\npredicted_k, predicted_indices = choose_k(model.predict(X[test_mask]))\n\n# Fair fixed-K baseline: select it on training scenes only.\nfixed_index = int(np.argmin(candidate_errors[train_mask].mean(axis=0)))\ntest_errors = candidate_errors[test_mask]\nselected_errors = test_errors[np.arange(len(test_errors)), predicted_indices]\noracle_errors = test_errors.min(axis=1)\ntrue_indices = np.argmin(test_errors, axis=1)\n\nprint(f'Train: {train_mask.sum()} examples; test: {test_mask.sum()} examples')\nprint(f'Exact best-candidate agreement: {np.mean(predicted_indices == true_indices):.1%}')\ncomparison = pd.DataFrame({\n    'Method': ['Fixed K chosen on training set', 'XGBoost-selected K', 'Best candidate with clean reference (oracle)'],\n    'Mean held-out synthetic MSE': [test_errors[:, fixed_index].mean(), selected_errors.mean(), oracle_errors.mean()],\n})\nprint(f'Fixed baseline K: {K_VALUES[fixed_index]:g}')\nprint(comparison.to_string(index=False))\nprint('\\nLower MSE is better. XGBoost is not guaranteed to beat the fixed baseline.')\nprint('Oracle uses the clean reference and cannot be used on the real microscope image.')\n",
+   "execution_count": null,
+   "outputs": [],
+   "id": "cell-19"
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": "## 10. Predict K for the original microscope image\n\nThe original image is divided by 255 to match the synthetic training scale, then\nthe same five features are extracted. There is no clean reference for this image,\nso the predicted K cannot be verified as optimal. Dividing by 255 is appropriate\nfor the original notebook's stated intensity scale; change it for other data.\n",
+   "id": "cell-20"
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "source": "real_features = np.asarray([extract_features(img.astype(float) / 255.0)])\nselected_k, _ = choose_k(model.predict(real_features))\nselected_k = float(selected_k[0])\nrestored_xgb = wiener_deconvolution(Gout, H, selected_k)\n\nprint(f'XGBoost-selected K = 1/SNR: {selected_k:g}')\nprint('Exploratory synthetic-trained selection, not a validated real-image optimum.')\nfig, axes = plt.subplots(1, 2, figsize=(10, 5))\nfor ax, image, title in zip(\n    axes,\n    [img, restored_xgb],\n    ['Original blurred microscope image', f'Wiener + XGBoost: K={selected_k:g}'],\n):\n    ax.imshow(image, cmap='gray', vmin=0, vmax=255)\n    ax.set_title(title)\n    ax.axis('off')\nplt.tight_layout()\nplt.show()\n\n# Model interpretation: training-based importance is not causal evidence.\nimportance = pd.Series(model.feature_importances_, index=FEATURE_NAMES).sort_values()\nimportance.plot.barh(title='XGBoost feature importance', figsize=(7, 3))\nplt.tight_layout()\nplt.show()\n",
+   "execution_count": null,
+   "outputs": [],
+   "id": "cell-21"
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": "## 11. What this extension demonstrates\n\n**Pipeline:** synthetic clean scene -> known blur + simulated noise -> six Wiener\nreconstructions -> lowest-MSE K label -> XGBoost -> K selection -> Wiener output.\n\nYou can describe it as a **proof of concept for learning Wiener parameter selection\non synthetic data**. Do not claim it proves improved restoration on real microscopy.\nTo strengthen it, collect independent clean/reference microscope images, use\nrealistic noise and PSF variation, and evaluate on unseen specimens. XGBoost is a\nlearned parameter selector here, not an image-to-image restoration network.\n\nThe original six-value comparison remains above. No original saved result is\npresented as newly executed output: run all cells to generate current results.\n\nAPI reference: https://xgboost.readthedocs.io/en/stable/python/python_api.html#xgboost.XGBRegressor\n",
+   "id": "cell-22"
+  }
+ ],
+ "metadata": {
+  "kernelspec": {
+   "display_name": "Python 3",
+   "language": "python",
+   "name": "python3"
+  },
+  "language_info": {
+   "codemirror_mode": {
+    "name": "ipython",
+    "version": 3
+   },
+   "file_extension": ".py",
+   "mimetype": "text/x-python",
+   "name": "python",
+   "nbconvert_exporter": "python",
+   "pygments_lexer": "ipython3",
+   "version": "3.13.5"
+  }
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}
