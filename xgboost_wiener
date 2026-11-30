@@ -1,0 +1,309 @@
+"""Wiener restoration with an explained XGBRegressor parameter selector.
+
+This is a standalone Python program, not a notebook fragment.
+
+Install:
+    python -m pip install numpy pandas matplotlib xgboost
+Run with CSV files beside this script:
+    python xgboost_wiener_explained.py
+Or specify their folder:
+    python xgboost_wiener_explained.py --data-dir "C:/path/to/data"
+
+Required inputs: autoexposed_img.csv and PSF_padded.csv.
+Default CSV format: first row contains column names (same as the original notebook).
+If your CSVs have NO column-name row, add --headerless.
+
+Outputs: evaluation.csv, features.csv, reconstruction.csv, two PNG figures,
+selected_parameter.txt, and the trained xgboost_model.json.
+
+IMPORTANT: no clean real microscope image is available. All training/evaluation
+uses synthetic scenes. Real-image parameter selection is experimental.
+XGBoost predicts a Wiener parameter, NOT pixels or a verified real-image optimum.
+"""
+
+from pathlib import Path
+import argparse
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--data-dir', type=Path, default=Path(__file__).resolve().parent,
+                        help='Folder containing the two original CSV inputs.')
+    parser.add_argument('--output-dir', type=Path, default=None,
+                        help='Output folder; defaults to data-dir/xgboost_results.')
+    parser.add_argument('--headerless', action='store_true',
+                        help='Use only when BOTH CSV inputs have no column-name row.')
+    args = parser.parse_args()
+    data_dir = args.data_dir.resolve()
+    output_dir = (args.output_dir or data_dir / 'xgboost_results').resolve()
+
+    # Read as floating-point arrays: deconvolution must retain negative/fractional values.
+    # Match the original 255x255 crop; this size is not required by FFT or XGBoost.
+    # The original one-pixel PSF alignment is retained, not independently calibrated.
+    csv_header = None if args.headerless else 0
+    def load_matrix(name):
+        path = data_dir / name
+        if not path.is_file():
+            raise FileNotFoundError(f'Missing {path}. Use --data-dir to select the CSV folder.')
+        matrix = pd.read_csv(path, header=csv_header).to_numpy(dtype=float)
+        if matrix.shape[0] < 255 or matrix.shape[1] < 255:
+            raise ValueError(f'{name}: need at least 255 rows and 255 columns; got {matrix.shape}. Check CSV headers.')
+        matrix = matrix[:255, :255]
+        if not np.isfinite(matrix).all():
+            raise ValueError(f'{name}: input contains missing or infinite values.')
+        return matrix
+
+    img = load_matrix('autoexposed_img.csv')
+    h = np.roll(load_matrix('PSF_padded.csv'), -1, axis=1)
+    if (h < 0).any() or h.sum() <= 0:
+        raise ValueError('The intensity PSF must be nonnegative and have a positive sum.')
+    h = h / h.sum()  # Sum=1: model blur redistribution separately from overall gain.
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Centered spatial coordinates -> ordinary FFT coordinates -> centered spectrum.
+    Gout = np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(img)))
+    H = np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(h)))
+    one_over_snr_values = [10, 1, 0.1, 0.01, 0.001, 0.0001]
+
+    def wiener_deconvolution(Gout, H, one_over_snr):
+        # H*: phase correction. |H|^2: transfer magnitude squared.
+        # K=1/SNR: positive noise penalty preventing unstable division by weak H.
+        # All array multiplications/divisions are element by element.
+        W = np.conj(H) / (np.abs(H)**2 + one_over_snr)
+        estimate = np.fft.fftshift(np.fft.ifft2(np.fft.ifftshift(W * Gout)))
+        return estimate.real  # Preserve signed estimates; do not use absolute value.
+
+    # ## 7. XGBoost: the simple idea
+    #
+    # 1. Generate clean synthetic cell-like images on a 0-1 intensity scale.
+    # 2. Blur each with the same prepared PSF and add different noise levels.
+    # 3. Try the six Wiener parameters. The value with the lowest **unclipped MSE**
+    #    against the known clean synthetic image becomes the training label.
+    # 4. Train a small XGBoost regressor to predict `log10(K)` from five observable features.
+    # 5. Map the prediction to the nearest of the six original values.
+    #
+    # Why regression? It handles the ordered, logarithmically spaced targets without
+    # requiring every possible parameter class to appear in the training set.
+    # The known simulated noise level and clean reference are used to construct data
+    # and labels, **never as model inputs**.
+    # FEATURE EXPLANATIONS
+    # mean: average brightness; std: total intensity variation (structure AND noise).
+    # gradient_energy: average squared horizontal/vertical differences, sensitive to
+    # edges and noise. np.gradient uses finite differences; it is not a learned layer.
+    # estimated_noise: median absolute deviation (MAD) of second differences.
+    # For independent Gaussian noise, [1,-2,1] has variance multiplier 1+4+1=6;
+    # 0.67448975 converts a Gaussian MAD into standard deviation.
+    # estimated_snr_db: 10*log10(estimated signal variance / estimated noise variance).
+    # 1e-12 avoids division/logarithm of zero; it is a numerical guard, not a noise model.
+    # The last two features are approximate: real structures can bias noise estimates.
+    # The model NEVER receives the true simulated noise level or clean image as input.
+    #
+    # LABEL EXPLANATIONS
+    # MSE = mean((restored-clean)**2). The label is log10(K) for the smallest MSE.
+    # Synthetic references make this supervised target available. There is no such
+    # reference for the real measurement. We do not train on six copies of one image.
+    # Log targets represent multiplicative parameter changes as equal numeric steps.
+    # The regressor returns a continuous log estimate, then nearest-grid selection
+    # restricts it to the original six K values. No classification probabilities are used.
+    from xgboost import XGBRegressor
+
+    SEED = 42                    # Repeatable synthetic data and model fitting.
+    N_SCENES = 60                # Small teaching dataset, not a tuned choice.
+    NOISE_LEVELS = [0.0003, 0.003, 0.02, 0.08, 0.25]  # On the 0-1 scale.
+    K_VALUES = np.asarray(one_over_snr_values, dtype=float)
+    LOG_K_VALUES = np.log10(K_VALUES)
+    FEATURE_NAMES = ['mean', 'std', 'gradient_energy', 'estimated_noise', 'estimated_snr_db']
+    rng = np.random.default_rng(SEED)
+
+    def centered_fft(image):
+        return np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(image)))
+
+    def centered_ifft(spectrum):
+        return np.fft.fftshift(np.fft.ifft2(np.fft.ifftshift(spectrum))).real
+
+    def make_clean_scene(shape, rng):
+        """Independent synthetic scene: smooth dark disks on a light background."""
+        yy, xx = np.mgrid[:shape[0], :shape[1]]
+        scene = np.full(shape, rng.uniform(0.65, 0.95), dtype=float)
+        for _ in range(int(rng.integers(8, 25))):
+            cx, cy = rng.uniform(0, shape[1]), rng.uniform(0, shape[0])
+            radius = rng.uniform(0.025, 0.09) * min(shape)
+            distance = np.sqrt((xx - cx)**2 + (yy - cy)**2)
+            edge = np.clip((distance - radius) / 0.8, -50, 50)
+            disk = 1.0 / (1.0 + np.exp(edge))
+            scene -= rng.uniform(0.15, 0.45) * disk
+        return np.clip(scene, 0, 1)
+
+    def extract_features(observed):
+        """Only use the observed image; no clean image or true noise is needed."""
+        # For independent Gaussian noise, a second difference has variance 6*sigma^2.
+        second_difference = np.diff(observed, n=2, axis=1)
+        mad = np.median(np.abs(second_difference - np.median(second_difference)))
+        noise_std = mad / (0.67448975 * np.sqrt(6))
+        # Image structure can bias this noise estimate. SNR is only a rough proxy.
+        noise_power = max(noise_std**2, 1e-12)
+        signal_power = max(observed.var() - noise_power, 1e-12)
+        snr_db = 10 * np.log10(signal_power / noise_power)
+        gy, gx = np.gradient(observed)
+        return [observed.mean(), observed.std(), np.mean(gx**2 + gy**2), noise_std, snr_db]
+
+    def choose_k(log_predictions):
+        log_predictions = np.asarray(log_predictions).reshape(-1)
+        indices = np.argmin(np.abs(log_predictions[:, None] - LOG_K_VALUES), axis=1)
+        return K_VALUES[indices], indices
+
+    # ## 8. Create labelled synthetic examples
+    #
+    # There are 60 independent scenes and five noisy measurements per scene (300
+    # examples). Noise levels span quiet to noisy observations. They are illustrative,
+    # not estimated from the real measurement. Small random variations avoid using only
+    # five exact noise strengths. Noisy images are not clipped: clipping would change
+    # the assumed additive-noise model. Training and inference both use the 0-1 scale.
+    #
+    # The PSF and FFT boundary convention match the original experiment. This is useful
+    # for a small demonstration, but does not establish robustness to a different PSF,
+    # real microscope noise, or nonperiodic boundaries.
+    X, labels, scene_ids, candidate_errors = [], [], [], []
+
+    for scene_id in range(N_SCENES):
+        clean = make_clean_scene(img.shape, rng)
+        blurred = centered_ifft(H * centered_fft(clean))
+        for noise_level in NOISE_LEVELS:
+            sigma = noise_level * rng.uniform(0.8, 1.2)
+            observed = blurred + rng.normal(0, sigma, size=clean.shape)
+            spectrum = centered_fft(observed)
+            errors = []
+            for k in K_VALUES:
+                restored = wiener_deconvolution(spectrum, H, k)
+                errors.append(np.mean((restored - clean)**2))
+            best_index = int(np.argmin(errors))
+            X.append(extract_features(observed))
+            labels.append(LOG_K_VALUES[best_index])
+            scene_ids.append(scene_id)
+            candidate_errors.append(errors)
+
+    X = np.asarray(X)
+    labels = np.asarray(labels)
+    scene_ids = np.asarray(scene_ids)
+    candidate_errors = np.asarray(candidate_errors)
+    print(f'Synthetic training/evaluation examples: {len(X)} from {N_SCENES} scenes')
+    print('Candidate K label counts:')
+    print(pd.Series(10.0**labels).value_counts().sort_index())
+
+    # ## 9. Train a small XGBoost model
+    #
+    # The first 45 independently generated scenes train the model; the other 15 scenes
+    # are held out. All noisy versions of a scene stay in one partition. This avoids
+    # testing on another noise realization of the same clean training image.
+    #
+    # - `n_estimators=100`: a small ensemble for a teaching example.
+    # - `max_depth=3`: shallow trees to limit model complexity.
+    # - `learning_rate=0.05`: modest updates from each boosting round.
+    # - `objective='reg:squarederror'`: predict a numeric log-parameter.
+    # - `tree_method='hist'`: efficient CPU training; no GPU required.
+    # - `random_state=42`: reproducible model configuration.
+    # - `n_jobs=2`: limit CPU use.
+    #
+    # These are simple starting settings, not claimed best hyperparameters. Tree models
+    # do not require standardizing these numerical features.
+    train_mask = scene_ids < 45
+    test_mask = ~train_mask
+    assert set(scene_ids[train_mask]).isdisjoint(set(scene_ids[test_mask]))
+
+    model = XGBRegressor(
+        n_estimators=100,
+        max_depth=3,
+        learning_rate=0.05,
+        objective='reg:squarederror',
+        tree_method='hist',
+        random_state=SEED,
+        n_jobs=2,
+    )
+    model.fit(X[train_mask], labels[train_mask])
+    predicted_k, predicted_indices = choose_k(model.predict(X[test_mask]))
+
+    # Fair fixed-K baseline: select it on training scenes only.
+    fixed_index = int(np.argmin(candidate_errors[train_mask].mean(axis=0)))
+    test_errors = candidate_errors[test_mask]
+    selected_errors = test_errors[np.arange(len(test_errors)), predicted_indices]
+    oracle_errors = test_errors.min(axis=1)
+    true_indices = np.argmin(test_errors, axis=1)
+
+    print(f'Train: {train_mask.sum()} examples; test: {test_mask.sum()} examples')
+    print(f'Exact best-candidate agreement: {np.mean(predicted_indices == true_indices):.1%}')
+    comparison = pd.DataFrame({
+        'Method': ['Fixed K chosen on training set', 'XGBoost-selected K', 'Best candidate with clean reference (oracle)'],
+        'Mean held-out synthetic MSE': [test_errors[:, fixed_index].mean(), selected_errors.mean(), oracle_errors.mean()],
+    })
+    print(f'Fixed baseline K: {K_VALUES[fixed_index]:g}')
+    print(comparison.to_string(index=False))
+    print('\nLower MSE is better. XGBoost is not guaranteed to beat the fixed baseline.')
+    print('Oracle uses the clean reference and cannot be used on the real microscope image.')
+
+    # ## 10. Predict K for the original microscope image
+    #
+    # The original image is divided by 255 to match the synthetic training scale, then
+    # the same five features are extracted. There is no clean reference for this image,
+    # so the predicted K cannot be verified as optimal. Dividing by 255 is appropriate
+    # for the original notebook's stated intensity scale; change it for other data.
+    real_features = np.asarray([extract_features(img.astype(float) / 255.0)])
+    selected_k, _ = choose_k(model.predict(real_features))
+    selected_k = float(selected_k[0])
+    restored_xgb = wiener_deconvolution(Gout, H, selected_k)
+
+    print(f'XGBoost-selected K = 1/SNR: {selected_k:g}')
+    print('Exploratory synthetic-trained selection, not a validated real-image optimum.')
+    fig, axes = plt.subplots(1, 2, figsize=(10, 5))
+    for ax, image, title in zip(
+        axes,
+        [img, restored_xgb],
+        ['Original blurred microscope image', f'Wiener + XGBoost: K={selected_k:g}'],
+    ):
+        ax.imshow(image, cmap='gray', vmin=0, vmax=255)
+        ax.set_title(title)
+        ax.axis('off')
+    plt.tight_layout()
+    plt.savefig(output_dir / 'restoration.png', dpi=150, bbox_inches='tight')
+    plt.close()
+
+    # Model interpretation: training-based importance is not causal evidence.
+    importance = pd.Series(model.feature_importances_, index=FEATURE_NAMES).sort_values()
+    importance.plot.barh(title='XGBoost feature importance', figsize=(7, 3))
+    plt.tight_layout()
+    plt.savefig(output_dir / 'feature_importance.png', dpi=150, bbox_inches='tight')
+    plt.close()
+
+    # ## 11. What this extension demonstrates
+    #
+    # **Pipeline:** synthetic clean scene -> known blur + simulated noise -> six Wiener
+    # reconstructions -> lowest-MSE K label -> XGBoost -> K selection -> Wiener output.
+    #
+    # You can describe it as a **proof of concept for learning Wiener parameter selection
+    # on synthetic data**. Do not claim it proves improved restoration on real microscopy.
+    # To strengthen it, collect independent clean/reference microscope images, use
+    # realistic noise and PSF variation, and evaluate on unseen specimens. XGBoost is a
+    # learned parameter selector here, not an image-to-image restoration network.
+    #
+    # The original six-value comparison remains above. No original saved result is
+    # presented as newly executed output: run all cells to generate current results.
+    #
+    # API reference: https://xgboost.readthedocs.io/en/stable/python/python_api.html#xgboost.XGBRegressor
+
+    # Save actual run results. CSV values are raw estimates, not clipped display pixels.
+    comparison.to_csv(output_dir / 'evaluation.csv', index=False)
+    pd.DataFrame(real_features, columns=FEATURE_NAMES).to_csv(output_dir / 'features.csv', index=False)
+    np.savetxt(output_dir / 'reconstruction.csv', restored_xgb, delimiter=',')
+    model.save_model(output_dir / 'xgboost_model.json')
+    (output_dir / 'selected_parameter.txt').write_text(
+        f'K = 1/SNR: {selected_k:g}\n'
+        'Synthetic-trained selection; not a validated real-image optimum.\n',
+        encoding='utf-8',
+    )
+    print(f'\nSaved results to {output_dir}')
+
+
+if __name__ == '__main__':
+    main()
